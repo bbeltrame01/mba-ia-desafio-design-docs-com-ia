@@ -1,0 +1,1790 @@
+{
+  "meta": {
+    "product": "Order Management System (OMS)",
+    "feature": "Sistema de Webhooks de Notificação de Pedidos",
+    "prd_owner": "Marcos (Product Manager)",
+    "version": "1.0",
+    "date": "2026-11-20"
+  },
+  "context": {
+    "summary": "Três clientes B2B (Atlas Comercial, MaxDistribuição e Nova Cargo) querem ser notificados quando o status dos pedidos muda, em vez de consultar o GET /orders de tempos em tempos. A feature envia webhooks de saída com o evento de mudança de status, assinados e com retry, e dá aos clientes a gestão dos seus webhooks pela API.",
+    "target_audience": [
+      "Clientes B2B Atlas Comercial, MaxDistribuição e Nova Cargo, que pediram a notificação de mudança de status dos seus pedidos",
+      "Usuários que representam o cliente, autenticados com JWT do sistema, que cadastram e gerenciam os webhooks diretamente pela API",
+      "Usuários com role ADMIN, que reprocessam eventos da DLQ"
+    ],
+    "key_use_cases": [
+      "O cliente cadastra um webhook com a URL e a lista de status que quer receber",
+      "O cliente recebe a notificação quando o status de um pedido seu muda, sem precisar consultar o GET /orders",
+      "O cliente consulta o histórico de entregas dos seus webhooks",
+      "O cliente rotaciona a secret do seu webhook pela API",
+      "O ADMIN reprocessa manualmente um evento que foi para a DLQ"
+    ],
+    "deployment_context": {
+      "type": "existing_system",
+      "description": "Novo módulo src/modules/webhooks na API existente do OMS, mais um worker em processo separado (src/worker.ts), usando o mesmo banco MySQL e o mesmo stack."
+    },
+    "problems": [
+      {
+        "description": "Os clientes consultam o GET /orders de tempos em tempos para saber se o status mudou, o que deixa a integração lenta e cara para eles.",
+        "impact": "Integração lenta e cara para os clientes B2B, que precisam atualizar manualmente.",
+        "priority": "high"
+      },
+      {
+        "description": "A Atlas Comercial pode migrar para o concorrente se a feature não for entregue até o fim do trimestre.",
+        "impact": "Risco de perda de cliente (Atlas migrar para o concorrente).",
+        "priority": "high"
+      }
+    ]
+  },
+  "goals": [
+    {
+      "goal": "Entregar o webhook ao cliente em tempo real",
+      "metric": "Tempo entre a mudança de status do pedido e a entrega do webhook",
+      "target": "Menos de 10 segundos"
+    },
+    {
+      "goal": "Entregar a feature em produção a tempo de atender a Atlas Comercial",
+      "metric": "Prazo de entrega da feature",
+      "target": "Fim de novembro; estimativa de três sprints, incluindo a revisão de segurança da Sofia no fim"
+    }
+  ],
+  "scope": {
+    "in_scope": [
+      "Webhooks de saída (outbound) do OMS para os clientes, com o evento de mudança de status do pedido",
+      "Cadastro, edição, remoção e listagem dos webhooks do cliente, com escolha dos status que ele quer receber",
+      "Entrega assinada com HMAC-SHA256, retry com backoff e DLQ",
+      "Rotação da secret pela API, com a anterior válida por 24 horas",
+      "Histórico de entregas por webhook, consultável pelo cliente",
+      "Endpoint de replay manual de DLQ, restrito a ADMIN"
+    ],
+    "out_of_scope": [
+      "Webhooks recebidos de clientes (inbound): a feature é só de saída",
+      "Aviso por email ao cliente quando o webhook falha (adiado para uma próxima fase)",
+      "Rate limiting de envio por cliente (adiado: observar e decidir depois)",
+      "Dashboard visual para o cliente ver os webhooks (projeto separado do time de frontend)",
+      "Arquivamento das linhas entregues da outbox (fora do escopo da feature)",
+      "Escala do worker para múltiplas instâncias (problema do futuro)"
+    ]
+  },
+  "functional_requirements": [
+    {
+      "id": "FR-001",
+      "name": "Cadastrar webhook",
+      "description": "O cliente cadastra um webhook pela API, autenticado com JWT, informando a URL e a lista de status que quer receber. A secret é gerada pela plataforma e devolvida na criação.",
+      "main_flow": [
+        "POST de cadastro com url e a lista de status de interesse",
+        "Plataforma gera a secret única do endpoint e a devolve na criação",
+        "A URL precisa ser https; o customer_id vem no body ou no path, não do JWT"
+      ],
+      "alternative_flows": [
+        "URL http é recusada com erro de validação"
+      ],
+      "known_errors": [
+        "Códigos de erro com prefixo WEBHOOK_ (ex.: WEBHOOK_INVALID_URL)"
+      ],
+      "priority": "high"
+    },
+    {
+      "id": "FR-002",
+      "name": "Editar, remover e listar webhooks",
+      "description": "O cliente edita (PATCH), remove (DELETE) e lista (GET) os webhooks de um customer. Qualquer role autenticada pode usar, por enquanto.",
+      "main_flow": [
+        "PATCH para editar o webhook",
+        "DELETE para remover o webhook",
+        "GET para listar os webhooks de um customer"
+      ],
+      "alternative_flows": [],
+      "known_errors": [
+        "WEBHOOK_NOT_FOUND quando o webhook não existe"
+      ],
+      "priority": "high"
+    },
+    {
+      "id": "FR-003",
+      "name": "Filtrar eventos por status",
+      "description": "Cada webhook escolhe a lista de status que quer ouvir. O filtro é aplicado na inserção da outbox: se nenhum webhook do customer quer aquele status, o evento nem é inserido. Cada webhook interessado gera sua própria linha na outbox, com event_id próprio e retry independente.",
+      "main_flow": [
+        "Webhook guarda a lista de status de interesse",
+        "Na mudança de status, só entra na outbox o evento que algum webhook do customer quer"
+      ],
+      "alternative_flows": [],
+      "known_errors": [],
+      "priority": "high"
+    },
+    {
+      "id": "FR-004",
+      "name": "Registrar o evento de mudança de status na mesma transação",
+      "description": "Na mudança de status do pedido (changeStatus), o evento é gravado na outbox dentro da mesma transação que atualiza o pedido e o histórico, com snapshot do payload na inserção.",
+      "main_flow": [
+        "Pedido muda de status",
+        "Uma linha por webhook interessado é inserida na outbox na mesma transação, com o payload já renderizado",
+        "Commit grava status e evento juntos"
+      ],
+      "alternative_flows": [
+        "Se a inserção na outbox falhar, a transação inteira sofre rollback"
+      ],
+      "known_errors": [],
+      "priority": "high"
+    },
+    {
+      "id": "FR-005",
+      "name": "Entregar o evento assinado ao cliente",
+      "description": "Um worker em processo separado lê a outbox e envia ao cliente uma chamada HTTP com payload JSON enxuto, assinada com HMAC-SHA256.",
+      "main_flow": [
+        "Worker busca os eventos pendentes mais antigos a cada 2 segundos",
+        "Envia um JSON enxuto com os dados da mudança de status e os campos básicos do pedido, sem os itens (formato e headers detalhados no FDD)",
+        "A requisição leva o identificador do evento, a assinatura, o timestamp de envio e o identificador do webhook",
+        "Resposta de sucesso marca o evento como entregue"
+      ],
+      "alternative_flows": [
+        "Sem resposta em 10 segundos, o worker trata como falha e marca para retry"
+      ],
+      "known_errors": [],
+      "priority": "high"
+    },
+    {
+      "id": "FR-006",
+      "name": "Reenviar com backoff e mover para a DLQ",
+      "description": "Falha na entrega gera retry com backoff exponencial: 1 envio inicial mais 5 retries (6 envios). Se o 5º retry falhar, o evento vai para a DLQ, em tabela separada, com payload, motivo da falha e timestamp.",
+      "main_flow": [
+        "Envio inicial falha",
+        "Retries agendados com backoff de 1 minuto, 5 minutos, 30 minutos, 2 horas e 12 horas",
+        "Se o 5º retry (6º envio) falhar, o evento é movido para a DLQ"
+      ],
+      "alternative_flows": [
+        "Cliente indisponível por cerca de 15 horas leva o evento à DLQ"
+      ],
+      "known_errors": [],
+      "priority": "high"
+    },
+    {
+      "id": "FR-007",
+      "name": "Consultar o histórico de entregas",
+      "description": "O cliente consulta as últimas entregas do seu webhook, com sucesso ou falha, payload, resposta e tempo de resposta.",
+      "main_flow": [
+        "GET /webhooks/:id/deliveries lista os últimos 100 envios do webhook",
+        "Cada item traz sucesso/falha, payload, response e tempo de resposta"
+      ],
+      "alternative_flows": [],
+      "known_errors": [],
+      "priority": "high"
+    },
+    {
+      "id": "FR-008",
+      "name": "Reprocessar evento da DLQ (ADMIN)",
+      "description": "O ADMIN recoloca um evento da DLQ na outbox como pendente, e a ação fica registrada para auditoria.",
+      "main_flow": [
+        "POST /admin/webhooks/dead-letter/:id/replay com role ADMIN",
+        "Evento volta para a outbox como pendente",
+        "Sistema registra quem fez o replay"
+      ],
+      "alternative_flows": [
+        "Usuário sem role ADMIN não pode executar o replay"
+      ],
+      "known_errors": [],
+      "priority": "high"
+    },
+    {
+      "id": "FR-009",
+      "name": "Rotacionar a secret do webhook",
+      "description": "O cliente pede uma nova secret pela API. A anterior continua válida por 24 horas e depois deixa de valer. Como o resto da configuração de webhook, exige usuário autenticado de qualquer role.",
+      "main_flow": [
+        "Cliente solicita nova secret pela API",
+        "Nova secret passa a assinar as entregas",
+        "A secret antiga segue válida por 24 horas em paralelo e depois expira"
+      ],
+      "alternative_flows": [],
+      "known_errors": [],
+      "priority": "high"
+    }
+  ],
+  "non_functional_requirements": [
+    {
+      "category": "performance",
+      "specifications": [
+        "Entrega ao cliente em menos de 10 segundos",
+        "Polling do worker a cada 2 segundos, com latência de leitura de até 2 segundos no pior caso, aceita",
+        "Timeout de 10 segundos na chamada HTTP do worker"
+      ]
+    },
+    {
+      "category": "availability",
+      "specifications": [
+        "O worker roda em processo separado da API, para que o reinício da API não derrube o worker"
+      ]
+    },
+    {
+      "category": "security",
+      "specifications": [
+        "Assinatura HMAC-SHA256 sobre o corpo do request, enviada em header",
+        "Secret única por endpoint de webhook, não global",
+        "Rotação de secret com período de tolerância de 24 horas",
+        "URL do webhook obrigatoriamente https, com validação no schema Zod",
+        "Replay de DLQ exige role ADMIN (requireRole existente) e registra quem executou"
+      ]
+    },
+    {
+      "category": "observability",
+      "specifications": [
+        "Logs com o Pino, já usado no projeto inteiro, sem ferramenta nova"
+      ]
+    },
+    {
+      "category": "reliability",
+      "specifications": [
+        "Entrega at-least-once: o cliente pode receber o mesmo evento duas vezes",
+        "X-Event-Id com UUID único por evento, para o cliente deduplicar do lado dele",
+        "Evento gravado na mesma transação da mudança de status, sem caso de status mudar e evento não sair",
+        "Ordenação por order_id, sem garantia global, enquanto houver um único worker",
+        "Limite de 64KB de payload, com erro se ultrapassar",
+        "Payload gravado como snapshot na inserção da outbox"
+      ]
+    },
+    {
+      "category": "compatibility",
+      "specifications": [
+        "Códigos de erro com prefixo WEBHOOK_, seguindo AppError e o error middleware existentes",
+        "Ids em UUID, como no resto do projeto"
+      ]
+    }
+  ],
+  "architecture": {
+    "approach": "Padrão outbox no MySQL existente, com worker em processo separado que entrega os eventos aos clientes; detalhes em docs/RFC.md.",
+    "components": [],
+    "integrations": []
+  },
+  "decisions_tradeoffs": [
+    {
+      "decision": "Outbox no MySQL, gravada na mesma transação da mudança de status (ADR-001, docs/adrs/ADR-001-outbox-mysql-transacao-atomica.md)",
+      "justification": "Sem infra nova e sem inconsistência entre status e evento.",
+      "trade_off": "Falha na outbox derruba a mudança de status."
+    },
+    {
+      "decision": "Worker com polling a cada 2 segundos (ADR-002, docs/adrs/ADR-002-worker-polling-2-segundos.md)",
+      "justification": "Atende o requisito de menos de 10 segundos sem mecanismo de notificação adicional, que o MySQL não oferece nativamente.",
+      "trade_off": "Até 2 segundos de latência de leitura."
+    },
+    {
+      "decision": "Worker em processo separado e único, ordenação por order_id (ADR-003, docs/adrs/ADR-003-worker-processo-separado-unico.md)",
+      "justification": "Isolamento da API e ordem previsível.",
+      "trade_off": "Não escala horizontalmente e não há ordenação global."
+    },
+    {
+      "decision": "Retry com backoff exponencial e 5 tentativas (ADR-004, docs/adrs/ADR-004-retry-backoff-exponencial-5-tentativas.md)",
+      "justification": "Cobre manutenções sem deixar evento pendurado.",
+      "trade_off": "Até quase 15 horas de atraso antes da falha permanente."
+    },
+    {
+      "decision": "DLQ em tabela separada com replay manual por ADMIN (ADR-005, docs/adrs/ADR-005-dlq-tabela-separada-replay-admin.md)",
+      "justification": "Outbox limpa e evidência para debug e reprocessamento.",
+      "trade_off": "Reprocessamento é manual."
+    },
+    {
+      "decision": "HMAC-SHA256 com secret por endpoint e rotação com 24h de tolerância (ADR-006, docs/adrs/ADR-006-hmac-sha256-secret-por-endpoint.md)",
+      "justification": "Isola o vazamento de uma secret a um cadastro e permite migrar sem corte.",
+      "trade_off": "Duas secrets válidas por 24 horas e rotação exposta pela API."
+    },
+    {
+      "decision": "Entrega at-least-once com X-Event-Id (ADR-007, docs/adrs/ADR-007-entrega-at-least-once-x-event-id.md)",
+      "justification": "Padrão de mercado e mais simples que exactly-once.",
+      "trade_off": "O cliente precisa deduplicar do lado dele."
+    },
+    {
+      "decision": "Reuso dos padrões existentes: módulo src/modules/webhooks, AppError, Pino e error middleware (ADR-008, docs/adrs/ADR-008-reuso-padroes-modulo-webhooks.md)",
+      "justification": "Consistência com a base e nenhuma dependência nova.",
+      "trade_off": "Módulo preso aos padrões atuais; o worker tem Prisma próprio."
+    }
+  ],
+  "dependencies": [
+    {
+      "type": "organizational",
+      "title": "Revisão de segurança da Sofia",
+      "description": "Reservar pelo menos dois dias úteis para a Sofia revisar o código de segurança (HMAC e geração de secret) antes do deploy."
+    },
+    {
+      "type": "organizational",
+      "title": "Documentação no portal de desenvolvedor (Marcos)",
+      "description": "Marcos documenta no portal como integrar via API e destaca a entrega at-least-once com deduplicação por event_id."
+    },
+    {
+      "type": "organizational",
+      "title": "Confirmação do prazo com a Atlas (Marcos)",
+      "description": "Marcos confirma o prazo com a Atlas e atualiza os clientes."
+    },
+    {
+      "type": "technical",
+      "title": "Alteração no changeStatus do order.service",
+      "description": "A transação de mudança de status passa a chamar publishWebhookEvent(tx, order, fromStatus, toStatus) para inserir na outbox."
+    },
+    {
+      "type": "technical",
+      "title": "MySQL e Prisma existentes",
+      "description": "A outbox e a DLQ usam o MySQL atual; o worker usa o mesmo banco e DATABASE_URL, com PrismaClient próprio."
+    },
+    {
+      "type": "organizational",
+      "title": "Usuários que representam o cliente com JWT",
+      "description": "Os clientes cadastram os webhooks pela API com JWT de usuários que os representam no sistema."
+    },
+    {
+      "type": "external",
+      "title": "Cliente preparado para deduplicar eventos",
+      "description": "O cliente precisa tratar o mesmo evento recebido duas vezes, deduplicando pelo X-Event-Id."
+    }
+  ],
+  "risks": [
+    {
+      "risk": "Falha na gravação da outbox faz a mudança de status sofrer rollback.",
+      "probability": "low",
+      "impact": "A indisponibilidade da outbox afeta o fluxo de pedidos.",
+      "mitigation": [
+        "Aceito de propósito: não pode haver caso de status mudar sem o evento sair."
+      ],
+      "contingency_plan": "A definir (sem origem na reunião).",
+      "probability_rationale": "Baixa: a outbox fica no mesmo MySQL da transação de status."
+    },
+    {
+      "risk": "Sem garantia de ordenação global; só por order_id e enquanto houver um único worker.",
+      "probability": "low",
+      "impact": "Escalar o worker perde a ordem.",
+      "mitigation": [
+        "Documentar como limitação conhecida; os clientes nunca pediram ordenação global."
+      ],
+      "contingency_plan": "Particionar por order_id ou usar lock pessimista ao escalar.",
+      "probability_rationale": "Baixa enquanto houver um único worker; escalar é problema do futuro."
+    },
+    {
+      "risk": "O cliente pode receber o evento com muito atraso: a janela de retry chega a quase 15 horas.",
+      "probability": "medium",
+      "impact": "Evento pode ficar até quase 15 horas sem ser entregue antes de ir para a DLQ.",
+      "mitigation": [
+        "Aceito pelo produto: cliente fora do ar por esse tempo já tem problema sério."
+      ],
+      "contingency_plan": "Replay manual pelo ADMIN a partir da DLQ.",
+      "probability_rationale": "Média: indisponibilidade de cliente já aconteceu."
+    },
+    {
+      "risk": "Vazamento da secret de um cliente, que já aconteceu em log de aplicação dele.",
+      "probability": "medium",
+      "impact": "Terceiros poderiam forjar eventos assinados daquele cadastro.",
+      "mitigation": [
+        "Secret única por endpoint limita o dano a um cadastro.",
+        "Rotação com grace period de 24 horas permite migrar sem corte."
+      ],
+      "contingency_plan": "Cliente rotaciona a secret pela API; a antiga vale por 24 horas.",
+      "probability_rationale": "Média: já aconteceu com cliente."
+    },
+    {
+      "risk": "O cliente recebe o mesmo evento duas vezes (at-least-once).",
+      "probability": "high",
+      "impact": "Processamento duplicado no lado do cliente se ele não deduplicar.",
+      "mitigation": [
+        "X-Event-Id único em cada evento para deduplicação.",
+        "Destacar o comportamento no portal de desenvolvedor."
+      ],
+      "contingency_plan": "Cliente deduplica pelo event_id do lado dele.",
+      "probability_rationale": "Alta: é comportamento esperado da garantia at-least-once."
+    },
+    {
+      "risk": "Cliente com muitos pedidos mudando de status pode receber uma rajada de chamadas, pois não há rate limiting de envio.",
+      "probability": "",
+      "impact": "Cliente bombardeado com chamadas (ex.: 50 em um minuto).",
+      "mitigation": [
+        "Observar o comportamento e decidir depois."
+      ],
+      "contingency_plan": "Implementar rate limiting se virar problema.",
+      "probability_rationale": "A definir: a reunião decidiu observar em produção antes de classificar."
+    },
+    {
+      "risk": "A Atlas pode migrar para o concorrente se o prazo de fim de trimestre não for cumprido.",
+      "probability": "medium",
+      "impact": "Perda de cliente B2B.",
+      "mitigation": [
+        "Estimativa de três sprints com revisão de segurança incluída, prazo confirmado com a Atlas pelo PM."
+      ],
+      "contingency_plan": "A definir (sem origem na reunião).",
+      "probability_rationale": "Média: ameaça explícita do cliente."
+    }
+  ],
+  "acceptance_criteria": [
+    "O webhook recebe o evento em menos de 10 segundos após a mudança de status do pedido",
+    "O cadastro de webhook com URL http é recusado com erro de validação",
+    "Evento com payload acima de 64KB não é enviado e gera erro",
+    "Se a inserção na outbox falhar, a mudança de status sofre rollback",
+    "Webhook que não escolheu o status da mudança não gera linha na outbox",
+    "Sem resposta em 10 segundos, a tentativa conta como falha e vai para retry",
+    "Após o envio inicial e 5 retries com backoff 1m/5m/30m/2h/12h sem sucesso (6 envios), o evento vai para a DLQ",
+    "Replay de DLQ só funciona com role ADMIN e registra quem o executou",
+    "Após a rotação, a secret antiga segue válida por 24 horas e depois deixa de valer",
+    "Toda entrega leva o identificador único do evento, a assinatura HMAC, o timestamp de envio e o identificador do webhook (nomes dos headers no FDD)",
+    "Reenvios do mesmo evento mantêm o mesmo X-Event-Id"
+  ],
+  "testing_validation": {
+    "test_types": [
+      "Testes ponta a ponta da integração com o order.service (vitest + supertest com banco MySQL real, no padrão de tests/orders.test.ts)",
+      "Revisão de segurança do código de HMAC e geração de secret pela Sofia, com pelo menos dois dias úteis antes do deploy",
+      "Revisão do design com Bruno e Diego antes de começar a codar"
+    ],
+    "strategy": "Validar os critérios de aceitação deste PRD com testes ponta a ponta no padrão já usado no projeto (supertest contra a API e banco real, tabelas limpas por tests/setup.ts), cobrindo a gravação na outbox dentro do changeStatus, entrega, retry, DLQ e replay; os critérios técnicos detalhados ficam no FDD. A revisão de segurança da Sofia é etapa obrigatória antes do deploy, incluída nas três sprints."
+  },
+  "trace": [
+    {
+      "id": "PRD-PUB-01",
+      "field": "context.target_audience[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:00] Marcos",
+          "quote": "três clientes B2B: Atlas Comercial, MaxDistribuição e Nova Cargo"
+        }
+      ]
+    },
+    {
+      "id": "PRD-PUB-02",
+      "field": "context.target_audience[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:32] Marcos",
+          "quote": "Pela nossa API direto, autenticado com JWT do nosso sistema. A gente tem usuários que representam o cliente."
+        }
+      ]
+    },
+    {
+      "id": "PRD-PUB-03",
+      "field": "context.target_audience[2]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:36] Sofia",
+          "quote": "Tem que ser ADMIN sim."
+        }
+      ]
+    },
+    {
+      "id": "PRD-CEN-01",
+      "field": "context.key_use_cases[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Marcos",
+          "quote": "Lista de status que ele quer receber"
+        }
+      ]
+    },
+    {
+      "id": "PRD-CEN-02",
+      "field": "context.key_use_cases[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:00] Marcos",
+          "quote": "Os três querem ser notificados em tempo real quando o status dos pedidos deles muda"
+        }
+      ]
+    },
+    {
+      "id": "PRD-CEN-03",
+      "field": "context.key_use_cases[2]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:34] Marcos",
+          "quote": "o cliente precisa conseguir ver o histórico de entregas"
+        }
+      ]
+    },
+    {
+      "id": "PRD-CEN-04",
+      "field": "context.key_use_cases[3]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:21] Sofia",
+          "quote": "Endpoint pro cliente conseguir pedir nova secret pela API"
+        }
+      ]
+    },
+    {
+      "id": "PRD-CEN-05",
+      "field": "context.key_use_cases[4]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:18] Diego",
+          "quote": "Manual via endpoint admin"
+        }
+      ]
+    },
+    {
+      "id": "PRD-PROB-01",
+      "field": "context.problems[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:00] Marcos",
+          "quote": "Hoje eles ficam batendo no GET /orders de tempos em tempos"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:00] Marcos",
+          "quote": "isso tá deixando a integração lenta e cara pra eles"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Larissa",
+          "quote": "Marcos, lista o que tu precisa que apareça."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:48] Larissa",
+          "quote": "Algo errado ou faltando?"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:02] Marcos",
+          "quote": "eles tenham que ficar atualizando manualmente"
+        }
+      ]
+    },
+    {
+      "id": "PRD-PROB-02",
+      "field": "context.problems[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:00] Marcos",
+          "quote": "se a gente não entregar isso até fim do trimestre, eles podem migrar pro nosso concorrente"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Larissa",
+          "quote": "Marcos, lista o que tu precisa que apareça."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:48] Larissa",
+          "quote": "Algo errado ou faltando?"
+        }
+      ]
+    },
+    {
+      "id": "PRD-OBJ-01",
+      "field": "goals[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:02] Marcos",
+          "quote": "qualquer coisa abaixo de 10 segundos já é \"tempo real\""
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:09] Diego",
+          "quote": "Polling de 2 segundos atende o requisito de \"abaixo de 10 segundos\""
+        }
+      ]
+    },
+    {
+      "id": "PRD-OBJ-02",
+      "field": "goals[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:45] Marcos",
+          "quote": "A Atlas quer pra fim de novembro"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:46] Larissa",
+          "quote": "Eu chuto três sprints incluindo revisão da Sofia"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:47] Larissa",
+          "quote": "Três sprints com a revisão da Sofia incluída no fim"
+        }
+      ]
+    },
+    {
+      "id": "PRD-ESC-01",
+      "field": "scope.in_scope[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:02] Marcos",
+          "quote": "Só saindo da gente pra eles."
+        }
+      ]
+    },
+    {
+      "id": "PRD-ESC-02",
+      "field": "scope.in_scope[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:33] Bruno",
+          "quote": "PATCH pra editar, DELETE pra remover, GET pra listar"
+        }
+      ]
+    },
+    {
+      "id": "PRD-ESC-03",
+      "field": "scope.in_scope[2]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:48] Larissa",
+          "quote": "Retry com backoff exponencial 1m/5m/30m/2h/12h, total 5 tentativas, depois DLQ persistida em tabela separada"
+        }
+      ]
+    },
+    {
+      "id": "PRD-ESC-04",
+      "field": "scope.in_scope[3]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:22] Sofia",
+          "quote": "suporte a rotação com grace period de 24h"
+        }
+      ]
+    },
+    {
+      "id": "PRD-ESC-05",
+      "field": "scope.in_scope[4]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:34] Marcos",
+          "quote": "GET /webhooks/:id/deliveries"
+        }
+      ]
+    },
+    {
+      "id": "PRD-ESC-06",
+      "field": "scope.in_scope[5]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:36] Larissa",
+          "quote": "role ADMIN obrigatório no replay"
+        }
+      ]
+    },
+    {
+      "id": "PRD-EXC-01",
+      "field": "scope.out_of_scope[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:02] Marcos",
+          "quote": "Eles querem receber, não mandar."
+        }
+      ]
+    },
+    {
+      "id": "PRD-EXC-02",
+      "field": "scope.out_of_scope[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:37] Larissa",
+          "quote": "Email tá fora de escopo dessa fase. Talvez próxima fase"
+        }
+      ]
+    },
+    {
+      "id": "PRD-EXC-03",
+      "field": "scope.out_of_scope[2]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:39] Larissa",
+          "quote": "Fica como \"observar e decidir depois\"."
+        }
+      ]
+    },
+    {
+      "id": "PRD-EXC-04",
+      "field": "scope.out_of_scope[3]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:40] Larissa",
+          "quote": "Não, agora não. Só endpoints. Painel é projeto separado do time de frontend."
+        }
+      ]
+    },
+    {
+      "id": "PRD-EXC-05",
+      "field": "scope.out_of_scope[4]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:08] Diego",
+          "quote": "fora do escopo dessa feature"
+        }
+      ]
+    },
+    {
+      "id": "PRD-EXC-06",
+      "field": "scope.out_of_scope[5]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:13] Diego",
+          "quote": "isso é problema do futuro, não agora"
+        }
+      ]
+    },
+    {
+      "id": "PRD-FR-01",
+      "field": "functional_requirements[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Marcos",
+          "quote": "secret é gerada pela gente e devolvida na criação"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:32] Larissa",
+          "quote": "o customer_id é passado no body ou no path. Não vem do JWT."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:23] Sofia",
+          "quote": "URL do webhook tem que ser https"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:28] Bruno",
+          "quote": "WEBHOOK_INVALID_URL"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Larissa",
+          "quote": "Marcos, lista o que tu precisa que apareça."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:48] Larissa",
+          "quote": "Algo errado ou faltando?"
+        }
+      ]
+    },
+    {
+      "id": "PRD-FR-02",
+      "field": "functional_requirements[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:33] Bruno",
+          "quote": "PATCH pra editar, DELETE pra remover, GET pra listar os webhooks de um customer"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:37] Sofia",
+          "quote": "Por enquanto sim."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:28] Bruno",
+          "quote": "WEBHOOK_NOT_FOUND"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Larissa",
+          "quote": "Marcos, lista o que tu precisa que apareça."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:48] Larissa",
+          "quote": "Algo errado ou faltando?"
+        }
+      ]
+    },
+    {
+      "id": "PRD-FR-03",
+      "field": "functional_requirements[2]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:33] Marcos",
+          "quote": "Filtro de eventos é uma lista dos status que o webhook quer ouvir"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:34] Bruno",
+          "quote": "Na inserção. Se nenhum webhook do customer quer aquele status, nem insere."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Larissa",
+          "quote": "Marcos, lista o que tu precisa que apareça."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:48] Larissa",
+          "quote": "Algo errado ou faltando?"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:44] Sofia",
+          "quote": "pra cliente que tem vários conseguir saber qual cadastro caiu naquele envio"
+        }
+      ]
+    },
+    {
+      "id": "PRD-FR-04",
+      "field": "functional_requirements[3]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:40] Bruno",
+          "quote": "A gente vai inserir na webhook_outbox dentro da mesma transação"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:52] Larissa",
+          "quote": "Eu prefiro renderizado já, na hora da inserção."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Larissa",
+          "quote": "Marcos, lista o que tu precisa que apareça."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:48] Larissa",
+          "quote": "Algo errado ou faltando?"
+        }
+      ]
+    },
+    {
+      "id": "PRD-FR-05",
+      "field": "functional_requirements[4]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:09] Diego",
+          "quote": "A cada 2 segundos, busca os eventos pendentes mais antigos"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:43] Diego",
+          "quote": "JSON com event_id, event_type tipo \"order.status_changed\""
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:44] Diego",
+          "quote": "X-Event-Id com o UUID, X-Signature com o HMAC, X-Timestamp"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:44] Sofia",
+          "quote": "X-Webhook-Id"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:42] Diego",
+          "quote": "10 segundos. Cliente lento que não responde em 10s a gente trata como falha e marca pra retry."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Larissa",
+          "quote": "Marcos, lista o que tu precisa que apareça."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:48] Larissa",
+          "quote": "Algo errado ou faltando?"
+        }
+      ]
+    },
+    {
+      "id": "PRD-FR-06",
+      "field": "functional_requirements[5]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:17] Larissa",
+          "quote": "Decidido: 5 tentativas, backoff 1m/5m/30m/2h/12h."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:18] Diego",
+          "quote": "tabela webhook_dead_letter separada, com a payload, motivo da falha e timestamp"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Larissa",
+          "quote": "Marcos, lista o que tu precisa que apareça."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:48] Larissa",
+          "quote": "Algo errado ou faltando?"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:16] Diego",
+          "quote": "a gente retentaria três vezes em 30 minutos e mataria"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:17] Diego",
+          "quote": "Total de quase 15 horas entre primeira falha e última tentativa."
+        }
+      ]
+    },
+    {
+      "id": "PRD-FR-07",
+      "field": "functional_requirements[6]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:34] Marcos",
+          "quote": "os últimos 100 webhooks que vocês mandaram pra mim, sucesso/falha, payload, response, tempo de resposta"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Larissa",
+          "quote": "Marcos, lista o que tu precisa que apareça."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:48] Larissa",
+          "quote": "Algo errado ou faltando?"
+        }
+      ]
+    },
+    {
+      "id": "PRD-FR-08",
+      "field": "functional_requirements[7]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:18] Diego",
+          "quote": "Recoloca na outbox como pendente."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:36] Sofia",
+          "quote": "o endpoint de admin tem que logar quem fez o replay, pra auditoria"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:36] Larissa",
+          "quote": "role ADMIN obrigatório no replay"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Larissa",
+          "quote": "Marcos, lista o que tu precisa que apareça."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:48] Larissa",
+          "quote": "Algo errado ou faltando?"
+        }
+      ]
+    },
+    {
+      "id": "PRD-FR-09",
+      "field": "functional_requirements[8]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:21] Sofia",
+          "quote": "Quando ele rotaciona, a antiga fica válida por 24 horas em paralelo"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:31] Larissa",
+          "quote": "Marcos, lista o que tu precisa que apareça."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:48] Larissa",
+          "quote": "Algo errado ou faltando?"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:37] Sofia",
+          "quote": "Por enquanto sim."
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-01",
+      "field": "non_functional_requirements[0].specifications[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:02] Marcos",
+          "quote": "qualquer coisa abaixo de 10 segundos"
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-02",
+      "field": "non_functional_requirements[0].specifications[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:10] Larissa",
+          "quote": "A latência mínima vai ser 2 segundos no pior caso. Aceitamos."
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-03",
+      "field": "non_functional_requirements[0].specifications[2]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:42] Diego",
+          "quote": "10 segundos. Cliente lento que não responde em 10s"
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-04",
+      "field": "non_functional_requirements[1].specifications[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:11] Diego",
+          "quote": "o worker tem que rodar como processo separado, não dentro da mesma instância da API. Senão se a API reinicia, perde o worker"
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-05",
+      "field": "non_functional_requirements[2].specifications[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:22] Sofia",
+          "quote": "HMAC-SHA256 sobre o corpo do request"
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-06",
+      "field": "non_functional_requirements[2].specifications[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:21] Sofia",
+          "quote": "cada endpoint de webhook do cliente tem que ter uma secret única"
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-07",
+      "field": "non_functional_requirements[2].specifications[2]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:22] Sofia",
+          "quote": "rotação com grace period de 24h"
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-08",
+      "field": "non_functional_requirements[2].specifications[3]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:23] Sofia",
+          "quote": "TLS obrigatório. URL do webhook tem que ser https."
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-09",
+      "field": "non_functional_requirements[2].specifications[4]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:36] Larissa",
+          "quote": "role ADMIN obrigatório no replay e a gente reaproveita o requireRole que já existe"
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-10",
+      "field": "non_functional_requirements[3].specifications[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:29] Bruno",
+          "quote": "o logger, que é Pino, já tá no projeto inteiro. Não vamos botar nada novo"
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-11",
+      "field": "non_functional_requirements[4].specifications[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:24] Diego",
+          "quote": "a gente vai garantir at-least-once"
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-12",
+      "field": "non_functional_requirements[4].specifications[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:25] Diego",
+          "quote": "um UUID gerado quando o evento entra na outbox"
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-13",
+      "field": "non_functional_requirements[4].specifications[2]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:40] Bruno",
+          "quote": "Não pode ter caso de status mudar e evento não sair."
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-14",
+      "field": "non_functional_requirements[4].specifications[3]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:13] Larissa",
+          "quote": "Não é garantia de ordering global, só por order_id e enquanto for single-worker."
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-15",
+      "field": "non_functional_requirements[4].specifications[4]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:24] Larissa",
+          "quote": "64KB de limite, erro caso ultrapasse"
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-16",
+      "field": "non_functional_requirements[4].specifications[5]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:52] Diego",
+          "quote": "snapshot na inserção"
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-17",
+      "field": "non_functional_requirements[5].specifications[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:29] Larissa",
+          "quote": "Prefixo WEBHOOK_ pra tudo do módulo."
+        }
+      ]
+    },
+    {
+      "id": "PRD-NFR-18",
+      "field": "non_functional_requirements[5].specifications[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:51] Larissa",
+          "quote": "UUID, segue o padrão do resto do projeto"
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEC-01",
+      "field": "decisions_tradeoffs[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:06] Diego",
+          "quote": "Não tem inconsistência possível."
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEC-02",
+      "field": "decisions_tradeoffs[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:10] Larissa",
+          "quote": "Worker em polling, 2s."
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEC-03",
+      "field": "decisions_tradeoffs[2]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:12] Diego",
+          "quote": "single-worker e ordering implícita por order_id"
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEC-04",
+      "field": "decisions_tradeoffs[3]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:17] Larissa",
+          "quote": "Decidido: 5 tentativas, backoff 1m/5m/30m/2h/12h."
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEC-05",
+      "field": "decisions_tradeoffs[4]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:18] Diego",
+          "quote": "Mais limpa a leitura da outbox principal"
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEC-06",
+      "field": "decisions_tradeoffs[5]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:21] Sofia",
+          "quote": "Senão se vaza uma, vaza tudo."
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEC-07",
+      "field": "decisions_tradeoffs[6]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:25] Diego",
+          "quote": "Garantir exactly-once exigiria coordenação dos dois lados"
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEC-08",
+      "field": "decisions_tradeoffs[7]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:30] Larissa",
+          "quote": "reuso máximo do que já existe"
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEP-01",
+      "field": "dependencies[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:46] Sofia",
+          "quote": "Reservem pelo menos dois dias úteis pra eu revisar o código de segurança antes do deploy."
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEP-02",
+      "field": "dependencies[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:40] Marcos",
+          "quote": "Eu documento no portal pros clientes saberem como integrar via API."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:26] Marcos",
+          "quote": "documentar isso bem destacado no portal de desenvolvedor"
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEP-03",
+      "field": "dependencies[2]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:47] Marcos",
+          "quote": "Eu confirmo prazo com eles."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:49] Marcos",
+          "quote": "Eu atualizo os clientes hoje à tarde."
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEP-04",
+      "field": "dependencies[3]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:41] Bruno",
+          "quote": "publishWebhookEvent(tx, order, fromStatus, toStatus)"
+        },
+        {
+          "type": "CODIGO",
+          "location": "src/modules/orders/order.service.ts",
+          "symbol": "changeStatus"
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEP-05",
+      "field": "dependencies[4]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:07] Diego",
+          "quote": "Outbox no MySQL existente resolve."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:30] Bruno",
+          "quote": "Mesmo banco, mesma DATABASE_URL"
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEP-06",
+      "field": "dependencies[5]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:32] Marcos",
+          "quote": "A gente tem usuários que representam o cliente."
+        }
+      ]
+    },
+    {
+      "id": "PRD-DEP-07",
+      "field": "dependencies[6]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:24] Diego",
+          "quote": "Ele tem que estar preparado."
+        }
+      ]
+    },
+    {
+      "id": "PRD-RISCO-01",
+      "field": "risks[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:04] Bruno",
+          "quote": "dá rollback na mudança de status"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:40] Bruno",
+          "quote": "Se a outbox falhar de inserir, rollback."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:07] Diego",
+          "quote": "Outbox no MySQL existente resolve."
+        }
+      ]
+    },
+    {
+      "id": "PRD-RISCO-02",
+      "field": "risks[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:13] Larissa",
+          "quote": "Documentamos como limitação conhecida."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:14] Marcos",
+          "quote": "Os clientes nunca pediram garantia de ordering global"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:12] Diego",
+          "quote": "Se a gente tem um único worker rodando, ele processa em ordem de created_at do outbox."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:13] Diego",
+          "quote": "Aí dá pra particionar por order_id, ou usar lock pessimista."
+        }
+      ]
+    },
+    {
+      "id": "PRD-RISCO-03",
+      "field": "risks[2]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:17] Diego",
+          "quote": "Total de quase 15 horas entre primeira falha e última tentativa."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:17] Marcos",
+          "quote": "Acho aceitável."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:16] Diego",
+          "quote": "Já tinha cliente nosso com indisponibilidade de duas horas em manutenção planejada."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:18] Diego",
+          "quote": "Manual via endpoint admin."
+        }
+      ]
+    },
+    {
+      "id": "PRD-RISCO-04",
+      "field": "risks[3]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:22] Diego",
+          "quote": "A gente já teve cliente que vazou secret em log de aplicação dele uma vez."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:21] Sofia",
+          "quote": "Senão se vaza uma, vaza tudo."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:22] Diego",
+          "quote": "A gente já teve cliente que vazou secret em log de aplicação dele uma vez."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:21] Sofia",
+          "quote": "Quando ele rotaciona, a antiga fica válida por 24 horas em paralelo"
+        }
+      ]
+    },
+    {
+      "id": "PRD-RISCO-05",
+      "field": "risks[4]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:24] Diego",
+          "quote": "Pode acontecer de o cliente receber o mesmo evento duas vezes."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:26] Marcos",
+          "quote": "documentar isso bem destacado no portal de desenvolvedor"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:24] Diego",
+          "quote": "Pode acontecer de o cliente receber o mesmo evento duas vezes."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:25] Diego",
+          "quote": "ele dedupica pelo event_id do lado dele"
+        }
+      ]
+    },
+    {
+      "id": "PRD-RISCO-06",
+      "field": "risks[5]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:38] Diego",
+          "quote": "se o cliente tem 50 pedidos mudando de status em um minuto, a gente bombardeia ele com 50 chamadas?"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:39] Larissa",
+          "quote": "Fica como \"observar e decidir depois\"."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:39] Larissa",
+          "quote": "Fica como \"observar e decidir depois\"."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:39] Diego",
+          "quote": "A gente observa e implementa se virar problema."
+        }
+      ]
+    },
+    {
+      "id": "PRD-RISCO-07",
+      "field": "risks[6]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:00] Marcos",
+          "quote": "eles podem migrar pro nosso concorrente"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:00] Marcos",
+          "quote": "A Atlas chegou a sugerir que se a gente não entregar isso até fim do trimestre, eles podem migrar pro nosso concorrente."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:47] Larissa",
+          "quote": "Três sprints com a revisão da Sofia incluída no fim."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:47] Marcos",
+          "quote": "Eu confirmo prazo com eles."
+        }
+      ]
+    },
+    {
+      "id": "PRD-CA-01",
+      "field": "acceptance_criteria[0]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:02] Marcos",
+          "quote": "qualquer coisa abaixo de 10 segundos"
+        }
+      ]
+    },
+    {
+      "id": "PRD-CA-02",
+      "field": "acceptance_criteria[1]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:23] Sofia",
+          "quote": "Se o cliente cadastrar http, recusamos com erro de validação."
+        }
+      ]
+    },
+    {
+      "id": "PRD-CA-03",
+      "field": "acceptance_criteria[2]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:24] Larissa",
+          "quote": "64KB de limite, erro caso ultrapasse"
+        }
+      ]
+    },
+    {
+      "id": "PRD-CA-04",
+      "field": "acceptance_criteria[3]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:40] Bruno",
+          "quote": "Se a outbox falhar de inserir, rollback."
+        }
+      ]
+    },
+    {
+      "id": "PRD-CA-05",
+      "field": "acceptance_criteria[4]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:34] Bruno",
+          "quote": "Se nenhum webhook do customer quer aquele status, nem insere."
+        }
+      ]
+    },
+    {
+      "id": "PRD-CA-06",
+      "field": "acceptance_criteria[5]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:42] Diego",
+          "quote": "a gente trata como falha e marca pra retry"
+        }
+      ]
+    },
+    {
+      "id": "PRD-CA-07",
+      "field": "acceptance_criteria[6]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:17] Larissa",
+          "quote": "Decidido: 5 tentativas, backoff 1m/5m/30m/2h/12h."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:17] Diego",
+          "quote": "Total de quase 15 horas entre primeira falha e última tentativa."
+        }
+      ]
+    },
+    {
+      "id": "PRD-CA-08",
+      "field": "acceptance_criteria[7]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:36] Sofia",
+          "quote": "Tem que ser ADMIN sim."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:36] Sofia",
+          "quote": "tem que logar quem fez o replay"
+        }
+      ]
+    },
+    {
+      "id": "PRD-CA-09",
+      "field": "acceptance_criteria[8]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:21] Sofia",
+          "quote": "a antiga fica válida por 24 horas em paralelo"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:21] Sofia",
+          "quote": "Depois disso, a antiga morre."
+        }
+      ]
+    },
+    {
+      "id": "PRD-CA-10",
+      "field": "acceptance_criteria[9]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:44] Diego",
+          "quote": "X-Event-Id com o UUID, X-Signature com o HMAC, X-Timestamp"
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:44] Sofia",
+          "quote": "X-Webhook-Id"
+        }
+      ]
+    },
+    {
+      "id": "PRD-CA-11",
+      "field": "acceptance_criteria[10]",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:25] Diego",
+          "quote": "É único por evento."
+        }
+      ]
+    },
+    {
+      "id": "PRD-TEST-01",
+      "field": "testing_validation",
+      "sources": [
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:46] Larissa",
+          "quote": "Integração no order.service e testes ponta a ponta é mais meio."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:46] Sofia",
+          "quote": "Reservem pelo menos dois dias úteis pra eu revisar o código de segurança antes do deploy."
+        },
+        {
+          "type": "TRANSCRICAO",
+          "location": "[09:50] Larissa",
+          "quote": "marcar uma sessão pro Bruno e o Diego revisarem comigo antes da gente começar a codar"
+        },
+        {
+          "type": "CODIGO",
+          "location": "tests/orders.test.ts",
+          "quote": "supertest"
+        },
+        {
+          "type": "CODIGO",
+          "location": "tests/setup.ts",
+          "quote": "deleteMany"
+        }
+      ]
+    }
+  ],
+  "_interview": {
+    "stages": {
+      "1": "confirmada",
+      "2": "confirmada",
+      "3": "confirmada",
+      "4": "confirmada",
+      "5": "confirmada",
+      "6": "confirmada",
+      "7": "confirmada",
+      "8": "confirmada",
+      "9": "confirmada",
+      "10": "confirmada",
+      "11": "confirmada",
+      "12": "confirmada"
+    },
+    "hypotheses": [],
+    "open_points": [
+      "Prazo: a transcrição não traz a data da reunião (só 'quinta-feira'); o PRD registra a meta 'fim de novembro' pedida pela Atlas [09:45] Marcos e a estimativa de três sprints [09:47] Larissa, sem data de início.",
+      "Plano de contingência dos riscos não aparece nas falas: campo vazio.",
+      "Disponibilidade (meta de uptime) e observabilidade de métricas/alertas não discutidas na reunião.",
+      "Estratégia de testes e tipos de teste (unitário, integração) não discutidos; só testes ponta a ponta [09:46].",
+      "Path e contrato do endpoint de rotação de secret não definidos na reunião (só endpoint pro cliente pedir nova secret).",
+      "Ponto em aberto herdado do RFC: quando endurecer as permissões do CRUD de webhook, hoje aberto a qualquer role autenticada [09:37].",
+      "Plano de contingência sem fonte para os riscos de rollback pela outbox e de perda da Atlas; probabilidade do risco de rajada fica A definir (observar em produção).",
+      "Probabilidade do risco de rajada sem rate limiting: A definir, a reunião decidiu observar em produção [09:39] Larissa."
+    ],
+    "sources": [
+      "TRANSCRICAO.md",
+      "docs/_processo/transcricao-indice.json",
+      "docs/RFC.md",
+      "docs/adrs/ADR-001..008",
+      "docs/_processo/rfc-data.json",
+      "src/modules/orders/order.service.ts (changeStatus)",
+      "Meta informada pelo chamador: produto, feature, versão, data, deployment"
+    ],
+    "rejected_without_source": []
+  }
+}
